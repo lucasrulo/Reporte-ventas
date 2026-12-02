@@ -758,6 +758,9 @@ class MeliReporte:
             s = r.json()
             out["estado_envio"] = estado_envio_meli(s.get("status"), s.get("substatus"))
             out["tracking"] = str(s.get("tracking_number") or "")
+            _lg = s.get("logistic_type") or (s.get("logistic") or {}).get("type") or ""
+            out["logistica"] = {"fulfillment": "Full", "self_service": "Flex", "cross_docking": "Colecta",
+                                "xd_drop_off": "Drop-off", "drop_off": "Drop-off"}.get(_lg, _lg)
             recv = s.get("receiver_address") or ((s.get("destination") or {}).get("shipping_address")) or {}
 
             def _nombre(x):
@@ -1654,6 +1657,168 @@ def generar_devoluciones(marca, start_date, end_date, status_placeholder, resour
     return reclamos, filas
 
 
+# ---------- Cambios (Full) ----------
+ESTADO_CAMBIO = {
+    "opened": "Abierto", "pending": "Pendiente", "in_progress": "En proceso", "processing": "En proceso",
+    "shipped": "Producto nuevo enviado", "delivered": "Cambio entregado", "completed": "Finalizado",
+    "closed": "Cerrado", "cancelled": "Cancelado", "failed": "Fallido", "expired": "Vencido",
+}
+TIPO_CAMBIO = {"change": "Cambio (otro talle/color/producto)", "replace": "Reemplazo (mismo producto)"}
+COLUMNAS_CAMBIO = [
+    "MARCA", "LOGISTICA", "PACK ID", "ORDEN ORIGINAL", "FECHA VENTA", "ID RECLAMO", "ID CAMBIO",
+    "FECHA CAMBIO", "ULTIMA ACTUALIZACION", "TIPO DE CAMBIO", "ESTADO CAMBIO", "MOTIVO",
+    "QUIEN DEVUELVE", "DNI / CUIT",
+    "SKU DEVUELTO", "ARTICULO DEVUELTO", "CANTIDAD DEVUELTA", "VALOR DEVUELTO",
+    "ESTADO DEVOLUCION", "TRACKING DEVOLUCION",
+    "NUEVA ORDEN", "SKU NUEVO", "ARTICULO NUEVO", "CANTIDAD NUEVA", "VALOR NUEVO",
+    "ESTADO ENVIO NUEVO", "TRACKING NUEVO",
+]
+
+
+@st.cache_resource
+def _cache_cambios():
+    return {}
+
+
+def obtener_cambio(rep, claim_id):
+    """Datos del cambio asociado a un reclamo (None si el reclamo no es un cambio)."""
+    cache = _cache_cambios()
+    if claim_id in cache:
+        return cache[claim_id]
+    res = None
+    for path in (f"/post-purchase/v1/claims/{claim_id}/changes", f"/post-purchase/v1/changes/{claim_id}",
+                 f"/marketplace/v2/claims/{claim_id}/changes"):
+        r = rep.get(path)
+        if r is not None and r.status_code == 200:
+            d = r.json()
+            if isinstance(d, list):
+                d = d[0] if d else None
+            if isinstance(d, dict) and (d.get("data") or d.get("results")):
+                lst = d.get("data") or d.get("results")
+                d = lst[0] if isinstance(lst, list) and lst else lst
+            if d:
+                res = d
+                break
+    cache[claim_id] = res
+    return res
+
+
+def _ids_nuevas_ordenes(cambio):
+    ids = []
+    for k in ("new_orders_ids", "new_order_ids", "new_orders", "orders_ids"):
+        v = cambio.get(k)
+        if isinstance(v, list):
+            ids += [str(x.get("id") if isinstance(x, dict) else x) for x in v if x]
+    for k in ("new_order_id", "new_order"):
+        v = cambio.get(k)
+        if v:
+            ids.append(str(v.get("id") if isinstance(v, dict) else v))
+    return list(dict.fromkeys(i for i in ids if i and i != "None"))
+
+
+def filas_cambio(rep, claim, cambio):
+    """Una fila por artículo devuelto, con la orden nueva del cambio al lado."""
+    ordenes = rep.ordenes_de(claim.get("resource"), claim.get("resource_id"))
+    if not ordenes:
+        return []
+    dev = rep.devolucion(claim["id"]) or {}
+    envio_dev = dev.get("shipping") or (dev.get("shipments") or [{}])[0] or {}
+
+    # Orden(es) nueva(s) del cambio
+    nuevas = []
+    for oid in _ids_nuevas_ordenes(cambio):
+        nuevas += rep.ordenes_de("order", oid)
+    items_nuevos = []
+    for on in nuevas:
+        env_n = rep.envio((on.get("shipping") or {}).get("id"))
+        for oi in on.get("order_items") or []:
+            it = oi.get("item") or {}
+            cant = int(num(oi.get("quantity")))
+            items_nuevos.append({
+                "NUEVA ORDEN": str(on.get("id")),
+                "SKU NUEVO": str(it.get("seller_sku") or it.get("seller_custom_field") or it.get("id") or ""),
+                "ARTICULO NUEVO": it.get("title", "") + (
+                    " / " + " ".join(str(a.get("value_name")) for a in (it.get("variation_attributes") or [])
+                                     if a.get("value_name")) if it.get("variation_attributes") else ""),
+                "CANTIDAD NUEVA": cant, "VALOR NUEVO": num(oi.get("unit_price")) * cant,
+                "ESTADO ENVIO NUEVO": env_n.get("estado_envio", ""), "TRACKING NUEVO": env_n.get("tracking", ""),
+            })
+    if not items_nuevos:
+        ids = ", ".join(_ids_nuevas_ordenes(cambio))
+        items_nuevos = [{"NUEVA ORDEN": ids or "(MeLi todavía no generó la orden nueva)"}]
+
+    tipo = cambio.get("type") or cambio.get("change_type") or ""
+    estado = cambio.get("status") or ""
+    base_cambio = {
+        "ID RECLAMO": str(claim["id"]), "ID CAMBIO": str(cambio.get("id") or ""),
+        "FECHA CAMBIO": _fecha_corta(cambio.get("date_created") or claim.get("date_created")),
+        "ULTIMA ACTUALIZACION": _fecha_corta(cambio.get("last_updated") or claim.get("last_updated")),
+        "TIPO DE CAMBIO": TIPO_CAMBIO.get(tipo, tipo),
+        "ESTADO CAMBIO": ESTADO_CAMBIO.get(estado, estado) + (
+            f" ({cambio.get('status_detail')})" if cambio.get("status_detail") else ""),
+        "MOTIVO": rep.motivo(claim.get("reason_id")),
+        "ESTADO DEVOLUCION": estado_devolucion(dev) if dev else "",
+        "TRACKING DEVOLUCION": str(envio_dev.get("tracking_number") or ""),
+    }
+    filas = []
+    for o in ordenes:
+        env = rep.envio((o.get("shipping") or {}).get("id"))
+        cliente = datos_cliente(o, billing_crudo(rep, o), env)
+        for k, oi in enumerate(o.get("order_items") or []):
+            it = oi.get("item") or {}
+            cant = int(num(oi.get("quantity")))
+            fila_orig = {
+                "MARCA": rep.marca, "LOGISTICA": env.get("logistica", ""),
+                "PACK ID": str(o.get("pack_id") or o["id"]), "ORDEN ORIGINAL": str(o["id"]),
+                "FECHA VENTA": _fecha_corta(o.get("date_created")), **base_cambio,
+                "QUIEN DEVUELVE": cliente.get("NOMBRE Y APELLIDO", ""), "DNI / CUIT": cliente.get("DNI / CUIT", ""),
+                "SKU DEVUELTO": str(it.get("seller_sku") or it.get("seller_custom_field") or it.get("id") or ""),
+                "ARTICULO DEVUELTO": it.get("title", "") + (
+                    " / " + " ".join(str(a.get("value_name")) for a in (it.get("variation_attributes") or [])
+                                     if a.get("value_name")) if it.get("variation_attributes") else ""),
+                "CANTIDAD DEVUELTA": cant, "VALOR DEVUELTO": num(oi.get("unit_price")) * cant,
+            }
+            # emparejar artículo devuelto con artículo nuevo (si hay varios, uno por fila)
+            nuevo = items_nuevos[k] if k < len(items_nuevos) else {}
+            filas.append({**fila_orig, **nuevo})
+        # artículos nuevos de más (ej. 1 devuelto -> 2 nuevos)
+        for extra in items_nuevos[len(o.get("order_items") or []):]:
+            filas.append({"MARCA": rep.marca, "PACK ID": str(o.get("pack_id") or o["id"]),
+                          "ORDEN ORIGINAL": str(o["id"]), **base_cambio, **extra})
+    return filas
+
+
+def generar_cambios(marca, start_date, end_date, status_placeholder, campo="date_created", solo_full=True,
+                    resource_id=None):
+    rep = MeliDevoluciones(marca, token_vigente(marca))
+    desde = datetime.combine(start_date, datetime.min.time()).replace(tzinfo=ZONA_AR)
+    hasta = datetime.combine(end_date, datetime.max.time()).replace(tzinfo=ZONA_AR)
+    reclamos = rep.buscar_reclamos(desde, hasta, status_placeholder, resource_id, campo=campo)
+    if not resource_id:
+        ya = {str(c.get("id")) for c in reclamos}
+        ordenes = rep.buscar_ordenes(desde, max(hasta, datetime.now(ZONA_AR)), status_placeholder,
+                                     campo="order.date_last_updated")
+        nuevos = list(dict.fromkeys(mid for o in ordenes for mid in rep.mediaciones_de(o) if str(mid) not in ya))
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for c in ex.map(rep.obtener_reclamo, nuevos):
+                if c:
+                    f = _ts(c.get(campo) or c.get("date_created"))
+                    if f is None or desde <= f <= hasta:
+                        reclamos.append(c)
+    status_placeholder.text(f"{marca}: buscando cambios en {len(reclamos)} reclamos...")
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        cambios = list(ex.map(lambda c: obtener_cambio(rep, c["id"]), reclamos))
+    pares = [(c, cb) for c, cb in zip(reclamos, cambios) if cb]
+    status_placeholder.text(f"{marca}: armando {len(pares)} cambios...")
+    filas = []
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for res in ex.map(lambda p: filas_cambio(rep, *p), pares):
+            filas.extend(res)
+    if solo_full:
+        filas = [f for f in filas if f.get("LOGISTICA") in ("Full", "")]
+    return pares, filas
+
+
 COLUMNAS_DEVOLUCION = [
     "MARCA", "PACK ID", "ORDEN MELI", "ORDER ID MP (ID PAGO)", "ID RECLAMO", "FECHA", "FECHA RECLAMO", "ULTIMA ACTUALIZACION",
     "ESTADO", "ESTADO DEL PEDIDO", "ESTADO DEVOLUCION", "ESTADO DINERO", "DESTINO DEVOLUCION",
@@ -1780,6 +1945,11 @@ def calcular_kpis(df, tipo):
     pedidos = col("PACK ID").nunique()
     unidades = pd.to_numeric(col("CANTIDAD"), errors="coerce").sum()
     valor = pd.to_numeric(col("VALOR ARTICULO"), errors="coerce").sum()
+    if tipo == "cambios":
+        return [("Cambios", _miles(col("ID RECLAMO").nunique()), True),
+                ("Unidades devueltas", _miles(pd.to_numeric(col("CANTIDAD DEVUELTA"), errors="coerce").sum()), False),
+                ("Órdenes nuevas", _miles(col("NUEVA ORDEN").replace("", pd.NA).dropna().nunique()), False),
+                ("Marcas", _miles(col("MARCA").nunique()), False)]
     if tipo == "contable":
         def suma(c):
             return pd.to_numeric(col(c), errors="coerce").sum()
@@ -2121,7 +2291,7 @@ with st.container(border=True):
 
         opciones_tipo = {"💰 Ventas": "Ventas", "↩️ Devoluciones": "Devoluciones",
                          "🚫 Cancelados / No entregados": "Cancelados / No entregados",
-                         "🧾 Contable": "Contable"}
+                         "🔁 Cambios": "Cambios", "🧾 Contable": "Contable"}
         tipo_meli = opciones_tipo[st.radio("Reporte", list(opciones_tipo), horizontal=True,
                                            label_visibility="collapsed")]
         if tipo_meli == "Contable":
@@ -2130,7 +2300,12 @@ with st.container(border=True):
         if tipo_meli == "Cancelados / No entregados":
             st.caption("Ventas pagadas que se cancelaron antes de entregarse o cuyo envío no llegó al comprador, "
                        "según la fecha en que pasó.")
-        if tipo_meli == "Devoluciones":
+        solo_full = True
+        if tipo_meli == "Cambios":
+            st.caption("Cambios de producto (talle, color o reemplazo): la orden original, lo que devuelve el "
+                       "cliente, la orden nueva del cambio con sus artículos y las fechas.")
+            solo_full = st.toggle("Solo envíos Full", value=True)
+        if tipo_meli in ("Devoluciones", "Cambios"):
             st.caption("Filtrar devoluciones por:")
             fecha_dev = st.radio("Filtrar devoluciones por", ["📬 Apertura del reclamo", "🔄 Última actualización"],
                                  horizontal=True, label_visibility="collapsed")
@@ -2275,6 +2450,57 @@ if canal == "MercadoLibre" and tipo_meli == "Contable":
                 if not encontrado:
                     st.markdown(f"**{id_x}** — no lo encontré en ninguna de las cuentas conectadas.")
 
+if canal == "MercadoLibre" and tipo_meli == "Cambios":
+    with st.expander("🔎 Revisar el cambio de un pack / orden puntual"):
+        ids_cb = st.text_area("Pack IDs u órdenes de MeLi (uno por línea)", key="ids_cambio", height=80)
+        if st.button("Revisar", key="btn_revisar_cambio") and ids_cb.strip():
+            ph_cb = st.empty()
+            for id_x in dict.fromkeys(x.strip() for x in ids_cb.replace(",", "\n").splitlines() if x.strip()):
+                encontrado = False
+                for m in MELI_CUENTAS:
+                    try:
+                        rep_cb = MeliDevoluciones(m, token_vigente(m))
+                        ords = rep_cb.ordenes_de(None, id_x)
+                    except Exception as e:
+                        if "no conectada" not in str(e):
+                            st.warning(f"{id_x} / {m}: {e}")
+                        continue
+                    if not ords:
+                        continue
+                    encontrado = True
+                    hoy_cb = datetime.now(ZONA_AR)
+                    recl = {}
+                    for o in ords:
+                        for tipo_r in ("order",):
+                            try:
+                                for c in rep_cb.buscar_reclamos(hoy_cb, hoy_cb, ph_cb, resource_id=str(o["id"]),
+                                                                resource=tipo_r):
+                                    recl[c["id"]] = c
+                            except RuntimeError:
+                                pass
+                        for mid in rep_cb.mediaciones_de(o):
+                            c = rep_cb.obtener_reclamo(mid)
+                            if c:
+                                recl[c["id"]] = c
+                    st.markdown(f"**{id_x}** — {m} · {len(recl)} reclamo(s)")
+                    filas_cb, crudo = [], {}
+                    for c in recl.values():
+                        cb = obtener_cambio(rep_cb, c["id"])
+                        crudo[str(c["id"])] = {"tipo_reclamo": c.get("type"), "related_entities": c.get("related_entities"),
+                                               "cambio": cb}
+                        if cb:
+                            filas_cb += filas_cambio(rep_cb, c, cb)
+                    ph_cb.empty()
+                    if filas_cb:
+                        st.dataframe(pd.DataFrame(filas_cb).reindex(columns=COLUMNAS_CAMBIO).fillna(""),
+                                     use_container_width=True, hide_index=True)
+                    else:
+                        st.info("MeLi no devuelve un cambio asociado a este pedido.")
+                    st.json(crudo, expanded=False)
+                    break
+                if not encontrado:
+                    st.markdown(f"**{id_x}** — no lo encontré en ninguna de las cuentas conectadas.")
+
 if canal == "MercadoLibre" and tipo_meli == "Devoluciones":
     with st.expander("🔎 Buscar devoluciones de packs / órdenes puntuales"):
         ids_txt = st.text_area("Pack IDs u órdenes de MeLi (uno por línea)", key="ids_dev", height=100)
@@ -2313,6 +2539,7 @@ if canal == "MercadoLibre" and tipo_meli == "Devoluciones":
 
 st.write("")
 _txt_boton = {"Ventas": "Generar reporte de ventas", "Devoluciones": "Generar reporte de devoluciones",
+              "Cambios": "Generar reporte de cambios",
               "Contable": "Generar reporte contable",
               "Cancelados / No entregados": "Generar reporte de cancelados"}
 if st.button(f"🚀  {_txt_boton[tipo_meli] if canal == 'MercadoLibre' else 'Generar reporte de Shopify'}",
@@ -2369,6 +2596,10 @@ if st.button(f"🚀  {_txt_boton[tipo_meli] if canal == 'MercadoLibre' else 'Gen
                         reclamos, filas = generar_devoluciones(marca, start_date, end_date, status_placeholder,
                                                                campo=campo_dev)
                         resultados.append((True, f"{marca} · {len(filas)} filas"))
+                    elif tipo_meli == "Cambios":
+                        pares, filas = generar_cambios(marca, start_date, end_date, status_placeholder,
+                                                       campo=campo_dev, solo_full=solo_full)
+                        resultados.append((True, f"{marca} · {len({f['ID RECLAMO'] for f in filas})} cambios"))
                     elif tipo_meli == "Contable":
                         ordenes, filas, errores_mp = generar_contable(marca, start_date, end_date, status_placeholder)
                         resultados.append((True, f"{marca} · {len(ordenes)} órdenes"))
@@ -2443,6 +2674,10 @@ if st.button(f"🚀  {_txt_boton[tipo_meli] if canal == 'MercadoLibre' else 'Gen
                 df = df[[c for c in COLUMNAS_DEVOLUCION if c in df.columns]]
                 descargar_excel(df, "Devoluciones MeLi",
                                 f"Devoluciones_MeLi_{start_date}_al_{end_date}.xlsx", start_time, "devoluciones")
+            elif tipo_meli == "Cambios":
+                df = df.reindex(columns=COLUMNAS_CAMBIO).fillna("")
+                descargar_excel(df, "Cambios MeLi", f"Cambios_MeLi_{start_date}_al_{end_date}.xlsx", start_time,
+                                "cambios")
             elif tipo_meli == "Contable":
                 df = df[[c for c in COLUMNAS_CONTABLE if c in df.columns]].fillna(0)
                 descargar_excel(df, "Contable MeLi", f"Contable_MeLi_{start_date}_al_{end_date}.xlsx", start_time,
@@ -2458,6 +2693,8 @@ if st.button(f"🚀  {_txt_boton[tipo_meli] if canal == 'MercadoLibre' else 'Gen
                 que = "devoluciones"
             elif canal == "MercadoLibre" and tipo_meli == "Contable":
                 que = "cobros"
+            elif canal == "MercadoLibre" and tipo_meli == "Cambios":
+                que = "cambios"
             elif canal == "MercadoLibre" and tipo_meli != "Ventas":
                 que = "cancelaciones ni envíos no entregados"
             st.info(f"🌤️ No se registraron {que} en el período seleccionado.")
