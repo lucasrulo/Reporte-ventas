@@ -690,16 +690,61 @@ def num(v):
         return 0.0
 
 
+class _RespCache:
+    """Respuesta guardada en caché (misma interfaz que usamos de requests.Response)."""
+    def __init__(self, status_code, data, text):
+        self.status_code, self._data, self.text = status_code, data, text
+
+    def json(self):
+        return self._data
+
+
+@st.cache_resource
+def _cache_api():
+    # {(user_id, path): (timestamp, status, json, text)} compartido entre sesiones, vida 10 min
+    return {"lock": threading.Lock(), "data": {}}
+
+
+_CACHEABLES = ("/orders/", "/packs/", "/shipments/", "/post-purchase/v2/claims/", "/post-purchase/v1/claims/",
+               "/marketplace/v2/claims/")
+_CACHE_TTL = 600
+
+
 class MeliReporte:
     def __init__(self, marca, tok):
         self.marca = marca
         self.tok = tok
         self.s = requests.Session()
+        # Muchas consultas en paralelo: pool de conexiones grande (evita reconectar en cada llamada)
+        adaptador = requests.adapters.HTTPAdapter(pool_connections=32, pool_maxsize=32)
+        self.s.mount("https://", adaptador)
         self.s.headers["Authorization"] = f"Bearer {tok['access_token']}"
         self._renovado = False
         self._lock = threading.Lock()
 
     def get(self, path, params=None):
+        # Caché de consultas repetidas (órdenes, envíos, reclamos, devoluciones): sin parámetros, solo 200
+        cacheable = params is None and path.startswith(_CACHEABLES) and "/search" not in path
+        if cacheable:
+            c = _cache_api()
+            clave = (self.tok.get("user_id"), path)
+            hit = c["data"].get(clave)
+            if hit and time_lib.time() - hit[0] < _CACHE_TTL:
+                return _RespCache(hit[1], hit[2], hit[3])
+        r = self._get_red(path, params)
+        if cacheable and r is not None and r.status_code == 200:
+            try:
+                c["data"][clave] = (time_lib.time(), 200, r.json(), "")
+                if len(c["data"]) > 60000:   # limpieza simple para no crecer sin límite
+                    viejo = time_lib.time() - _CACHE_TTL
+                    with c["lock"]:
+                        for k in [k for k, v in list(c["data"].items()) if v[0] < viejo]:
+                            c["data"].pop(k, None)
+            except ValueError:
+                pass
+        return r
+
+    def _get_red(self, path, params=None):
         r = None
         for intento in range(5):
             try:
@@ -721,31 +766,43 @@ class MeliReporte:
             return r
         return r
 
+    def _buscar_ventana(self, campo, ini, fin):
+        """Todas las órdenes de una ventana de fechas (paginando de a 50)."""
+        ordenes, offset = [], 0
+        while True:
+            params = {
+                "seller": self.tok["user_id"],
+                f"{campo}.from": ini.strftime("%Y-%m-%dT%H:%M:%S.000-03:00"),
+                f"{campo}.to": fin.strftime("%Y-%m-%dT%H:%M:%S.000-03:00"),
+                "sort": "date_asc", "limit": 50, "offset": offset,
+            }
+            r = self.get("/orders/search", params)
+            if r is None or r.status_code != 200:
+                raise RuntimeError(f"/orders/search HTTP {getattr(r, 'status_code', '?')} {getattr(r, 'text', '')[:200]}")
+            d = r.json()
+            res = d.get("results", [])
+            ordenes.extend(res)
+            offset += len(res)
+            if not res or offset >= d.get("paging", {}).get("total", 0) or offset >= 9950:
+                return ordenes
+
     def buscar_ordenes(self, desde, hasta, status_placeholder, campo="order.date_created"):
-        """Órdenes por fecha (creación o última actualización), en ventanas de 3 días
-        (el search no pagina más allá de ~10k)."""
-        ordenes, ini = [], desde
+        """Órdenes por fecha (creación o última actualización). Se parte el rango en ventanas de 1 día
+        (3 días si el rango es largo) y se consultan varias en paralelo."""
+        paso = timedelta(days=1) if (hasta - desde) <= timedelta(days=45) else timedelta(days=3)
+        ventanas, ini = [], desde
         while ini < hasta:
-            fin = min(ini + timedelta(days=3), hasta)
-            offset = 0
-            while True:
-                params = {
-                    "seller": self.tok["user_id"],
-                    f"{campo}.from": ini.strftime("%Y-%m-%dT%H:%M:%S.000-03:00"),
-                    f"{campo}.to": fin.strftime("%Y-%m-%dT%H:%M:%S.000-03:00"),
-                    "sort": "date_asc", "limit": 50, "offset": offset,
-                }
-                r = self.get("/orders/search", params)
-                if r is None or r.status_code != 200:
-                    raise RuntimeError(f"/orders/search HTTP {getattr(r, 'status_code', '?')} {getattr(r, 'text', '')[:200]}")
-                d = r.json()
-                res = d.get("results", [])
-                ordenes.extend(res)
-                offset += len(res)
-                status_placeholder.text(f"{self.marca}: {len(ordenes)} órdenes descargadas...")
-                if not res or offset >= d.get("paging", {}).get("total", 0) or offset >= 9950:
-                    break
+            fin = min(ini + paso, hasta)
+            ventanas.append((ini, fin))
             ini = fin
+        ordenes = []
+        from concurrent.futures import as_completed
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futuros = [ex.submit(self._buscar_ventana, campo, a, b) for a, b in ventanas]
+            for i, fut in enumerate(as_completed(futuros), 1):
+                ordenes.extend(fut.result())
+                status_placeholder.text(f"{self.marca}: {len(ordenes)} órdenes descargadas "
+                                        f"({i}/{len(ventanas)} días)...")
         return list({o["id"]: o for o in ordenes}.values())
 
     def envio(self, shipping_id):
@@ -1624,18 +1681,21 @@ def generar_devoluciones(marca, start_date, end_date, status_placeholder, resour
         nuevos = [mid for o in ordenes for mid in rep.mediaciones_de(o) if str(mid) not in ya]
         nuevos = list(dict.fromkeys(nuevos))
         status_placeholder.text(f"{marca}: revisando {len(nuevos)} reclamos informados por las órdenes...")
-        with ThreadPoolExecutor(max_workers=6) as ex:
+        with ThreadPoolExecutor(max_workers=12) as ex:
             for c in ex.map(rep.obtener_reclamo, nuevos):
                 if not c:
                     continue
                 f = _ts(c.get(campo) or c.get("date_created"))
                 if f is None or desde <= f <= hasta:
                     reclamos.append(c)
-    status_placeholder.text(f"{marca}: revisando {len(reclamos)} reclamos con posible devolución...")
     filas = []
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        for res in ex.map(rep.filas_reclamo, reclamos):
-            filas.extend(res)
+    from concurrent.futures import as_completed
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        futuros = [ex.submit(rep.filas_reclamo, c) for c in reclamos]
+        for i, fut in enumerate(as_completed(futuros), 1):
+            filas.extend(fut.result())
+            if i % 10 == 0 or i == len(futuros):
+                status_placeholder.text(f"{marca}: procesando reclamos {i}/{len(futuros)}...")
 
     # Órdenes canceladas después de entregadas = devoluciones aunque no haya reclamo visible
     cubiertas = {str(f["ORDEN MELI"]) for f in filas}
