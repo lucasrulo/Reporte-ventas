@@ -136,9 +136,38 @@ def graphql_url(store_info):
     return f"https://{store_info['url']}/admin/api/{API_VERSION}/graphql.json"
 
 
+@st.cache_resource
+def _tokens_shopify():
+    # {tienda: (token, vence)} para apps del Dev Dashboard (el token dura 24 hs)
+    return {}
+
+
+def token_shopify(store_info):
+    """Token de la Admin API. Dos formas de configurar una tienda en los secrets:
+    - App vieja (custom app creada en el admin): token = "shpat_..."
+    - App nueva del Dev Dashboard (obligatorio desde 2026): client_id + client_secret.
+      En ese caso se pide el token con 'client credentials' y se renueva solo antes de que venza."""
+    if store_info.get("token"):
+        return store_info["token"]
+    cache = _tokens_shopify()
+    tienda = store_info["url"]
+    guardado = cache.get(tienda)
+    if guardado and guardado[1] - time_lib.time() > 600:
+        return guardado[0]
+    r = requests.post(f"https://{tienda}/admin/oauth/access_token", timeout=30,
+                      data={"grant_type": "client_credentials", "client_id": store_info.get("client_id", ""),
+                            "client_secret": store_info.get("client_secret", "")})
+    if r.status_code != 200:
+        raise RuntimeError(f"Shopify no entregó el token de {tienda} (HTTP {r.status_code}): {r.text[:200]}. "
+                           "Revisá client_id / client_secret y que la app esté instalada en la tienda.")
+    d = r.json()
+    cache[tienda] = (d["access_token"], time_lib.time() + int(d.get("expires_in", 86399)))
+    return d["access_token"]
+
+
 def graphql_headers(store_info):
     return {
-        "X-Shopify-Access-Token": store_info["token"],
+        "X-Shopify-Access-Token": token_shopify(store_info),
         "Content-Type": "application/json",
     }
 
